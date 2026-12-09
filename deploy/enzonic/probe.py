@@ -25,6 +25,8 @@ class Probe(BaseHTTPRequestHandler):
         forwarded = self.headers.get_all('X-Forwarded-Proto', [])
         https = len(forwarded) == 1 and forwarded[0].strip().lower() == 'https'
         print(f'Enzonic probe: peer={category}; forwarded_https={https}', flush=True)
+        if category == 'private' and https:
+            print(f'Enzonic tunnel peer address: {peer}', flush=True)
         body = b'Voraxend connection check. Dashboard is not enabled.\n'
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')

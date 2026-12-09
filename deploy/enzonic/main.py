@@ -1,14 +1,12 @@
-"""Start Voraxend on Enzonic after checking that the migrated queue is paused.
-
-Upload this file as ``main.py`` in the server's project root. Sending must be
-explicitly resumed by the operator after the hosted dashboard is available.
-"""
+"""Start Voraxend and its optional protected Enzonic dashboard gateway."""
 
 import os
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 
 def main() -> None:
@@ -25,27 +23,34 @@ def main() -> None:
     except sqlite3.Error:
         raise SystemExit('Cannot read the migrated database. Check the uploaded archive.') from None
 
-    if not row or not row[0]:
-        raise SystemExit('Sending is not paused. Review the queue before starting this migration launcher.')
+    if row is None:
+        raise SystemExit('The migrated database does not contain a sending state. Refusing startup.')
 
-    print('Migration verified; sending is paused. Starting Voraxend.', flush=True)
+    state = 'paused' if row[0] else 'enabled by the operator'
+    print(f'Migration verified; sending is {state}. Starting Voraxend.', flush=True)
+    load_dotenv(root / '.env', override=False)
     from sellbird.main import main as run_engine
 
-    probe_path = root / 'probe.py'
-    probe = None
+    host = os.environ.get('VORAX_PUBLIC_HOST', '')
+    peer = os.environ.get('VORAX_PROXY_IP', '')
+    web_path = root / ('enzonic_web.py' if host and peer else 'probe.py')
+    web = None
     try:
-        if probe_path.is_file():
-            probe = subprocess.Popen([sys.executable, '-u', str(probe_path)], cwd=root)
-            print('Public connection probe started; the dashboard is not enabled.', flush=True)
+        if web_path.is_file():
+            web = subprocess.Popen([sys.executable, '-u', str(web_path)], cwd=root)
+            if not (host and peer):
+                print('Public connection probe started; the dashboard is not enabled.', flush=True)
+        else:
+            print('Dashboard gateway is missing; the agent will run without it.', flush=True)
         run_engine()
     finally:
-        if probe is not None and probe.poll() is None:
-            probe.terminate()
+        if web is not None and web.poll() is None:
+            web.terminate()
             try:
-                probe.wait(timeout=5)
+                web.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                probe.kill()
-                probe.wait()
+                web.kill()
+                web.wait()
 
 
 if __name__ == '__main__':
