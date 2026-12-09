@@ -19,6 +19,13 @@ CONFIG = SimpleNamespace(channels=SimpleNamespace(email=SimpleNamespace(
     provider="gmail", require_approval=True)))
 
 
+@pytest.mark.asyncio
+async def test_local_discovery_prioritizes_listings_over_old_prospects_and_campaigns():
+    config = SimpleNamespace(icp=SimpleNamespace(local_business_discovery=True))
+    summary = {"prospects": {"new": 5}, "writable_prospects": 5, "draft_campaigns": 2}
+    assert await decide_next_action(None, None, config, summary=summary) == "prospect"
+
+
 @pytest_asyncio.fixture
 async def state(tmp_path):
     state = StateManager(str(tmp_path / "stall.db"))

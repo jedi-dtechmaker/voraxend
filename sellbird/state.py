@@ -679,6 +679,13 @@ MIGRATIONS: list[str] = [
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, approved_at TIMESTAMP, posted_at TIMESTAMP);
     CREATE INDEX IF NOT EXISTS idx_social_posts_status ON social_posts(status, created_at);
     """,
+    # Count requests before sending them, including rejected or failed calls.
+    """
+    ALTER TABLE usage_log ADD COLUMN groq_calls INTEGER DEFAULT 0;
+    """,
+    """
+    ALTER TABLE usage_log ADD COLUMN openrouter_calls INTEGER DEFAULT 0;
+    """,
 ]
 
 # The deal on a person (set_deal) and the agent's request log.
@@ -687,8 +694,8 @@ DEAL_TEXT_MAX = 300
 DEAL_NOTES_MAX = 4000
 AGENT_LOG_KEEP = 5000
 
-BRAIN_PROVIDERS = ("claude", "codex")
-_USAGE_LOG_COLUMN = {"claude": "claude_calls", "codex": "codex_calls"}
+BRAIN_PROVIDERS = ("claude", "codex", "groq", "openrouter")
+_USAGE_LOG_COLUMN = {"claude": "claude_calls", "codex": "codex_calls", "groq": "groq_calls", "openrouter": "openrouter_calls"}
 
 # When a company was last profiled: the newer of the explicit check stamp
 # (set on every attempt, reachable or not) and its latest profile observation
@@ -3478,6 +3485,32 @@ class StateManager:
             )
             await db.commit()
 
+    async def reserve_groq_call(self, limit: int) -> bool:
+        """Atomically count one attempted call without exceeding the local cap."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                """INSERT INTO usage_log (id, date, groq_calls) VALUES (?, ?, 1)
+                   ON CONFLICT(date) DO UPDATE SET groq_calls = groq_calls + 1
+                   WHERE groq_calls < ? RETURNING groq_calls""",
+                (_new_id(), date.today().isoformat(), limit),
+            )
+            reserved = await cursor.fetchone()
+            await db.commit()
+            return reserved is not None
+
+    async def reserve_openrouter_call(self, limit: int) -> bool:
+        """Atomically count one OpenRouter attempt without exceeding the local cap."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                """INSERT INTO usage_log (id, date, openrouter_calls) VALUES (?, ?, 1)
+                   ON CONFLICT(date) DO UPDATE SET openrouter_calls = openrouter_calls + 1
+                   WHERE openrouter_calls < ? RETURNING openrouter_calls""",
+                (_new_id(), date.today().isoformat(), limit),
+            )
+            reserved = await cursor.fetchone()
+            await db.commit()
+            return reserved is not None
+
     # ── Per-call usage accounting (usage_events) ──
 
     async def record_usage_event(
@@ -3629,11 +3662,13 @@ class StateManager:
             ) as cursor:
                 auto_reply_handoffs = (await cursor.fetchone())[0]
             async with db.execute(
-                "SELECT claude_calls, codex_calls FROM usage_log WHERE date = ?", (today,)
+                "SELECT claude_calls, codex_calls, groq_calls, openrouter_calls FROM usage_log WHERE date = ?", (today,)
             ) as cursor:
                 usage_row = await cursor.fetchone()
                 usage_today = (usage_row[0] or 0) if usage_row else 0
                 codex_today = (usage_row[1] or 0) if usage_row else 0
+                groq_today = (usage_row[2] or 0) if usage_row else 0
+                openrouter_today = (usage_row[3] or 0) if usage_row else 0
 
         return {
             "prospects": prospect_counts,
@@ -3654,7 +3689,7 @@ class StateManager:
             "open_conversations": open_conversations,
             "auto_reply_handoffs": auto_reply_handoffs,
             "usage_today": usage_today,  # Claude calls (kept for compatibility)
-            "usage_today_by_provider": {"claude": usage_today, "codex": codex_today},
+            "usage_today_by_provider": {"claude": usage_today, "codex": codex_today, "groq": groq_today, "openrouter": openrouter_today},
             # Companies discovered but not yet read. The heartbeat profiles
             # these every cycle — it is free, so it never competes with the
             # Claude budget the rest of the loop is rationing.

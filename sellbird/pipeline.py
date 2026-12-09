@@ -90,6 +90,7 @@ async def run_prospecting(
     profile: bool = True,
     profile_limit: int = 200,
     dry_run: bool = False,
+    no_website_listed: bool = False,
 ) -> PipelineReport:
     """Discover businesses, then read what their websites say about them.
 
@@ -104,12 +105,18 @@ async def run_prospecting(
     discovery = await run_discovery(
         state, config, provider or DEFAULT_PROVIDER, queries,
         max_spend=max_spend, dry_run=dry_run,
+        no_website_listed=no_website_listed,
     )
     report.discover = discovery.as_dict()
     report.errors.extend(discovery.errors)
 
     if dry_run:
         report.skipped = "dry run"
+        return report
+    if no_website_listed:
+        # Domainless prospects cannot be profiled via their website; profiling
+        # here would sweep up unrelated old companies from the database.
+        report.skipped = "profiling skipped for listings without a website"
         return report
     if not profile:
         report.skipped = "profiling skipped"

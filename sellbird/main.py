@@ -172,6 +172,13 @@ async def decide_next_action(
     if summary is None:
         summary = await state.get_state_summary()
 
+    # Local listing discovery is a review-only workflow. Existing prospects
+    # and campaigns may belong to the previous targeting criteria, so they
+    # must not cause new outreach drafts or starve the local listing search.
+    if getattr(getattr(config, "icp", None), "local_business_discovery", False):
+        logger.info("Decision: prospect (finding local listings for review)")
+        return "prospect"
+
     # Only prospects the Writer can draft for trigger writing: one with a
     # guessed email stays 'new' for good, and counting it starved Scout.
     new_prospects, writable = _new_counts(summary)
@@ -375,8 +382,12 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             # and say why, rather than running agents that would each fail.
             problem = await brain.preflight()
             if problem:
+                if getattr(getattr(config, "icp", None), "local_business_discovery", False):
+                    # Local listings need no model calls, so an exhausted or
+                    # unavailable AI must not prevent this search.
+                    await _run_agents([("prospect", scout.run())])
                 logger.error(
-                    f"Sellbird is paused: {problem} Nothing was sent or changed. "
+                    f"AI work is paused: {problem} Nothing was sent. "
                     f"Re-checking in {config.usage.heartbeat_interval_minutes} minutes."
                 )
                 if await _interruptible_sleep(interval, stop_event):
@@ -388,6 +399,8 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             if not await brain.is_within_budget(
                 max_calls, max_percent=config.usage.max_daily_claude_percent
             ):
+                if getattr(getattr(config, "icp", None), "local_business_discovery", False):
+                    await _run_agents([("prospect", scout.run())])
                 logger.info(
                     f"{brain.provider_label} usage limit reached "
                     f"({config.usage.max_daily_claude_percent}% of quota or "
@@ -442,7 +455,8 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             # business with no model call, so it costs nothing against the
             # Claude budget the rest of this loop is rationing — and it is what
             # turns a name and a domain into something worth writing about.
-            if summary.get("unprofiled", 0):
+            if (summary.get("unprofiled", 0)
+                    and not getattr(getattr(config, "icp", None), "local_business_discovery", False)):
                 tasks.append(("profile", run_profile_stage(state, limit=25, config=config)))
 
             outcomes = await _run_agents(tasks)

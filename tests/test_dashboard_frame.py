@@ -44,13 +44,12 @@ def test_every_old_tab_is_still_a_screen_inside_one_of_the_seven_places():
         assert f'<div id="{screen}" class="section' in html, screen
 
 
-def test_the_logo_is_the_signature_file_not_typed_text(client):
-    html = client.get("/").text
-    assert "<span>sellbird</span>" not in html
-    assert 'class="logo"' in html
-    svg = client.get("/static/sellbird-signature.svg")
-    assert svg.status_code == 200 and svg.headers["content-type"].startswith("image/svg+xml")
-    assert "sellbird-signature.svg" in client.get("/static/app.css").text
+def test_dashboard_uses_voraxend_identity():
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    assert "<title>Voraxend</title>" in html
+    assert 'class="brand-name">voraxend' in html
+    assert '/static/voraxend-mark.svg' in html
+    assert '<svg' in (WEB / 'voraxend-mark.svg').read_text(encoding='utf-8')
 
 
 def test_the_layout_sizes_to_its_own_frame():
@@ -60,7 +59,7 @@ def test_the_layout_sizes_to_its_own_frame():
     # Window-width rules are left only for the dialog, which lives outside the frame.
     window_rules = re.findall(r"@media \(max-width: \d+px\) \{ (\S+)", css)
     assert set(window_rules) <= {".modal-stats", ".provider-picks"}
-    assert "#1D4ED8" not in css and "#244B62" in css   # Pale Harbor, not the old blue
+    assert "--accent: #286342" in css  # Voraxend workspace palette
 
 
 def test_a_screen_fragment_survives_and_a_token_fragment_does_not():

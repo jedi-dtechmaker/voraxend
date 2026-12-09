@@ -102,6 +102,21 @@ async def test_hunter_backfill_spends_no_credit_on_a_listed_company(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_hunter_failure_does_not_mark_company_as_checked(monkeypatch):
+    scout = make_scout(COMPANIES[2:])
+    scout.env = SimpleNamespace(hunter_api_key="fake-key")
+
+    async def unavailable(*args, **kwargs):
+        return None
+
+    import sellbird.integrations.email_finder as ef
+    monkeypatch.setattr(ef, "hunter_domain_people", unavailable)
+    monkeypatch.setattr(ef, "_hunter_monthly_cap", lambda: 25)
+    assert await scout._prospect_via_hunter() == 0
+    assert scout.state.checked == []
+
+
+@pytest.mark.asyncio
 async def test_discovery_drops_a_listed_company_before_it_becomes_a_row():
     scout = make_scout([])
     ensured = []

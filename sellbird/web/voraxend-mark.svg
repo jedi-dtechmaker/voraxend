@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Voraxend">
+  <rect width="48" height="48" rx="13" fill="#203b2c"/>
+  <path d="M10 12.5 20.2 35h7.2L38 12.5h-7.5l-6.4 14.8-6.5-14.8z" fill="#c8ef8b"/>
+  <circle cx="36" cy="12" r="3" fill="#f4f9e8"/>
+</svg>

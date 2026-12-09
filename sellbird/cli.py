@@ -248,6 +248,8 @@ def cmd_status(args):
         by_provider = summary.get("usage_today_by_provider", {})
         print(f"  Claude calls today:   {by_provider.get('claude', summary['usage_today'])}")
         print(f"  Codex calls today:    {by_provider.get('codex', 0)}")
+        print(f"  Groq calls today:     {by_provider.get('groq', 0)}")
+        print(f"  OpenRouter calls today: {by_provider.get('openrouter', 0)}")
         from sellbird.config import compliance_notice, load_config, sending_notice
         loaded = None
         try:
@@ -319,11 +321,14 @@ def cmd_status(args):
                 elif brain.provider == "codex":
                     print(f"  Brain:                {label} ready (CLI, isolation, login, "
                           "model and account checked; no prompt sent)")
+                elif brain.provider in ("groq", "openrouter"):
+                    print(f"  Brain:                {label} key and local settings present "
+                          "(key and model access not verified; no prompt sent)")
                 else:
                     print(f"  Brain:                {label} CLI isolation flags present "
                           "(login not checked: Claude is checked by its first call)")
         elif brain_status.get("status") == "paused":
-            label = {"claude": "Claude", "codex": "Codex"}.get(brain_status.get("provider"), "Brain")
+            label = {"claude": "Claude", "codex": "Codex", "groq": "Groq", "openrouter": "OpenRouter"}.get(brain_status.get("provider"), "Brain")
             print(f"  Brain:                {label} PAUSED since {brain_status.get('since', '?')}")
             print(f"                        {brain_status.get('reason', '')}")
         print()
@@ -365,7 +370,7 @@ def cmd_usage(args):
         except Exception:
             pass
 
-        label = {"claude": "Claude", "codex": "Codex"}.get(provider, "Brain")
+        label = {"claude": "Claude", "codex": "Codex", "groq": "Groq", "openrouter": "OpenRouter"}.get(provider, "Brain")
         print(f"\n  {label} Usage")
         print("  " + "=" * 52)
         if windows:
@@ -531,6 +536,35 @@ def cmd_microsoft(args):
         asyncio.run(_test())
 
 
+def cmd_smtp(args):
+    """Test the primary .env SMTP and IMAP logins without sending mail."""
+    from sellbird.config import load_config, load_env
+
+    env = load_env()
+    if args.smtp_action == "diagnose":
+        from sellbird.smtp_diagnose import diagnose
+        sys.exit(0 if diagnose(env) else 1)
+
+    from sellbird.integrations.smtp_mail import SmtpImapProvider
+
+    async def _test():
+        provider = SmtpImapProvider(load_config(), env)
+        ok, detail = await provider.test_connection()
+        if ok:
+            detail = "SMTP and IMAP logins succeeded. No email was sent."
+        else:
+            # Some servers include the login or password in their error text.
+            # Don't echo credentials into terminal output or shared logs.
+            credentials = (provider.smtp_user, provider.smtp_pass,
+                           provider.imap_user, provider.imap_pass)
+            for value in sorted({v for v in credentials if v}, key=len, reverse=True):
+                detail = detail.replace(value, "[redacted]")
+        print(f"\n  {'✓' if ok else '✗'} {detail}\n")
+        sys.exit(0 if ok else 1)
+
+    asyncio.run(_test())
+
+
 def cmd_outbox(args):
     """Review and approve queued outgoing emails."""
     from sellbird.state import StateManager
@@ -649,6 +683,10 @@ def cmd_discover(args):
         # early" line and exit code 0: a silent no-op that reads as
         # success.
         provider = PROVIDERS[args.provider]
+        no_website_listed = getattr(args, "no_website_listed", False)
+        if no_website_listed and provider.kind != "listings":
+            print("\n  --no-website-listed requires a listings provider such as osm.\n")
+            raise SystemExit(2)
         missing = provider.missing_keys(load_env().model_dump())
         if missing and not args.estimate:
             names = ", ".join(k.upper() for k in missing)
@@ -677,7 +715,8 @@ def cmd_discover(args):
                                 depth=args.depth, limit=args.limit, preset=preset)
 
         report = await run_discovery(state, config, args.provider, queries,
-                                     max_spend=args.max_spend, dry_run=True)
+                                     max_spend=args.max_spend, dry_run=True,
+                                     no_website_listed=no_website_listed)
         print(f"\n  {len(queries)} queries via {PROVIDERS[args.provider].label}")
         for q in queries[:8]:
             print(f"    - {q.keyword()}" + ("" if q.coordinate else
@@ -686,6 +725,9 @@ def cmd_discover(args):
             print(f"    ... and {len(queries) - 8} more")
         print(f"\n  Estimated cost: ${report.estimated_cost:.4f}"
               f"   (cap: ${args.max_spend:.2f})")
+        if no_website_listed:
+            print("  Only listings with no website recorded will be saved. "
+                  "Verify each business: missing data does not prove it has no site.")
 
         if args.estimate:
             print("\n  Estimate only. Re-run without --estimate to collect.\n")
@@ -697,6 +739,7 @@ def cmd_discover(args):
         result = await run_prospecting(
             state, config, args.provider, queries,
             max_spend=args.max_spend, profile=not args.no_profile,
+            no_website_listed=no_website_listed,
         )
         r = result.discover or {}
         ran = r.get("queries_ran", 0)
@@ -709,12 +752,17 @@ def cmd_discover(args):
         # stop reading the block, and this is the line worth noticing.
         if r.get("excluded"):
             print(f"    {r['excluded']} skipped — on your do-not-contact list")
+        if no_website_listed:
+            print(f"    {r.get('website_filter_skipped', 0)} skipped — "
+                  "website listed or website status unknown")
         print(f"    {r.get('observations', 0)} observations recorded")
         print(f"    actual cost: ${r.get('actual_cost', 0):.4f}")
         if r.get("stopped"):
             print(f"    stopped early: {r['stopped']}")
 
-        if args.no_profile:
+        if no_website_listed:
+            print("\n  PROFILE — skipped for listings without a website")
+        elif args.no_profile:
             print("\n  PROFILE — skipped (--no-profile)")
         else:
             print(f"\n  PROFILE — {result.profiled_companies} sites read, "
@@ -1358,8 +1406,8 @@ def main():
         help="Max pages to crawl (default: 100)",
     )
     sub.add_argument(
-        "--provider", choices=["claude", "codex"], default=None,
-        help="Subscription to think with (default: the one in your config, else claude)",
+        "--provider", choices=["claude", "codex", "groq", "openrouter"], default=None,
+        help="AI provider (default: the one in your config, else claude)",
     )
     sub.add_argument("--model", default=None, help="Model for this provider (default: provider default)")
     sub.add_argument(
@@ -1383,7 +1431,7 @@ def main():
     sub.add_argument(
         "--check", action="store_true",
         help="Also check the configured brain now (Codex: CLI version, isolation "
-             "and login; Claude: CLI isolation flags; no model call)",
+             "and login; Claude: CLI isolation flags; Groq/OpenRouter: key and settings; no model call)",
     )
     sub.set_defaults(func=cmd_status)
 
@@ -1420,6 +1468,12 @@ def main():
                      help="auth: one-time sign-in; test: verify connection")
     sub.set_defaults(func=cmd_microsoft)
 
+    # sellbird smtp test
+    sub = subparsers.add_parser("smtp", help="Test the primary SMTP and IMAP mailbox")
+    sub.add_argument("smtp_action", choices=["test", "diagnose"],
+                     help="test: verify logins; diagnose: check DNS and TCP without logging in")
+    sub.set_defaults(func=cmd_smtp)
+
     # sellbird outbox
     sub = subparsers.add_parser("outbox", help="Review/approve queued emails")
     sub.add_argument("--approve", metavar="ID", default="", help="Approve one item")
@@ -1455,6 +1509,9 @@ def main():
                           "funding: companies announcing a raise on their own site in the last 18 months")
     sub.add_argument("--no-profile", action="store_true",
                      help="Don't profile what was found (profiling is free)")
+    sub.add_argument("--no-website-listed", action="store_true",
+                     help="Only save listings with no website recorded; verify manually. "
+                          "Skips website profiling and requires a listings provider.")
     sub.set_defaults(func=cmd_discover)
 
     sub = subparsers.add_parser(
@@ -1506,7 +1563,7 @@ def main():
     sub.set_defaults(func=cmd_precleared_key)
 
     # sellbird usage
-    sub = subparsers.add_parser("usage", help="Show brain usage and quota (Claude or Codex)")
+    sub = subparsers.add_parser("usage", help="Show brain usage and quota (Claude, Codex, Groq or OpenRouter)")
     sub.add_argument("--days", type=int, default=30, help="Breakdown window (default: 30)")
     sub.set_defaults(func=cmd_usage)
 

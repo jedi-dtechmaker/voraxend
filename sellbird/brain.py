@@ -40,7 +40,7 @@ _NON_RETRYABLE_PATTERNS = (
 )
 
 
-PROVIDER_LABELS = {"claude": "Claude", "codex": "Codex"}
+PROVIDER_LABELS = {"claude": "Claude", "codex": "Codex", "groq": "Groq", "openrouter": "OpenRouter"}
 
 # Settings key holding the brain's last health transition, for `sellbird
 # status` and the dashboard: {"provider", "status": "ok"|"paused", "reason",
@@ -130,10 +130,13 @@ class Brain:
                 model=self.model, reasoning_effort=self.config.reasoning_effort
             )
             self.quota = CodexQuotaClient(self.codex)
-        else:
+        elif self.provider == "claude":
             # Lazy import avoids a cycle (quota -> usage -> state).
             from sellbird.integrations.quota import QuotaClient
             self.quota = QuotaClient()
+        else:
+            # Groq does not expose the subscription quota used by Claude.
+            self.quota = None
 
     @property
     def provider_label(self) -> str:
@@ -166,6 +169,10 @@ class Brain:
         PROVIDER_RECHECK_SECONDS, so a persistent problem doesn't start
         runtimes every heartbeat.
         """
+        if self.provider == "groq":
+            return await self._groq_preflight()
+        if self.provider == "openrouter":
+            return await self._openrouter_preflight()
         if self.provider != "codex":
             return await self._claude_preflight()
         from sellbird.codex import CodexError
@@ -222,16 +229,107 @@ class Brain:
             await self._mark_available()
         return ""
 
+    async def _groq_preflight(self) -> str:
+        from sellbird.groq import ALLOWED_MODELS, DEFAULT_MODEL, GroqError, api_key
+
+        await self._expire_usage_pause()
+        if self.paused_reason and not self.unavailable:
+            return self.paused_reason
+        key = api_key()
+        model = self.model or DEFAULT_MODEL
+        if (self.unavailable and self._fingerprint() == self._unavailable_fingerprint
+                and time.monotonic() - self._unavailable_at < PROVIDER_RECHECK_SECONDS):
+            return self.unavailable
+        if not key:
+            await self._mark_unavailable(GroqError("Add GROQ_API_KEY to .env to use Groq.", "setup"))
+            return self.unavailable
+        if model not in ALLOWED_MODELS:
+            await self._mark_unavailable(GroqError("Choose a supported Groq text model; see docs/groq.md.", "setup"))
+            return self.unavailable
+        if self.unavailable:
+            await self._mark_available()
+        if not self._status_synced:
+            try:
+                stored = active_brain_status(
+                    await self.state.get_setting(BRAIN_STATUS_KEY), self.provider)
+            except Exception:
+                return "Cannot read the Groq status; check the database."
+            self._status_synced = True
+            until = stored.get("until")
+            if (stored.get("status") == "paused" and stored.get("kind") == "usage_limit"
+                    and isinstance(until, (int, float)) and until > time.time()):
+                self._usage_limited_until = time.monotonic() + (until - time.time())
+                self._usage_pause_recorded = True
+                return self.paused_reason
+            if stored.get("status") == "paused":
+                await self._mark_available()
+        try:
+            calls = await self.state.get_usage_today(provider="groq")
+        except Exception:
+            return "Cannot read the Groq daily limit; check the database."
+        if calls >= self.config.groq_daily_calls:
+            return "Groq's local daily request limit is reached; try again tomorrow."
+        return ""
+
+    async def _openrouter_preflight(self) -> str:
+        from sellbird.openrouter import DEFAULT_MODEL, OpenRouterError, api_key, is_free_model
+
+        await self._expire_usage_pause()
+        if self.paused_reason and not self.unavailable:
+            return self.paused_reason
+        key = api_key()
+        model = self.model or DEFAULT_MODEL
+        if (self.unavailable and self._fingerprint() == self._unavailable_fingerprint
+                and time.monotonic() - self._unavailable_at < PROVIDER_RECHECK_SECONDS):
+            return self.unavailable
+        if not key:
+            await self._mark_unavailable(OpenRouterError("Add OPENROUTER_API_KEY to .env to use OpenRouter.", "setup"))
+            return self.unavailable
+        if not is_free_model(model):
+            await self._mark_unavailable(OpenRouterError("Choose openrouter/free or a model ending in :free; see docs/openrouter.md.", "setup"))
+            return self.unavailable
+        if self.unavailable:
+            await self._mark_available()
+        if not self._status_synced:
+            try:
+                stored = active_brain_status(await self.state.get_setting(BRAIN_STATUS_KEY), self.provider)
+            except Exception:
+                return "Cannot read the OpenRouter status; check the database."
+            self._status_synced = True
+            until = stored.get("until")
+            if (stored.get("status") == "paused" and stored.get("kind") == "usage_limit"
+                    and isinstance(until, (int, float)) and until > time.time()):
+                self._usage_limited_until = time.monotonic() + (until - time.time())
+                self._usage_pause_recorded = True
+                return self.paused_reason
+            if stored.get("status") == "paused":
+                await self._mark_available()
+        try:
+            calls = await self.state.get_usage_today(provider="openrouter")
+        except Exception:
+            return "Cannot read the OpenRouter daily limit; check the database."
+        if calls >= self.config.openrouter_daily_calls:
+            return "OpenRouter's local daily request limit is reached; try again tomorrow."
+        return ""
+
     def _fingerprint(self):
         if self.provider == "codex":
             return self.codex.fingerprint()
+        if self.provider in ("groq", "openrouter"):
+            import hashlib
+            if self.provider == "groq":
+                from sellbird.groq import api_key
+            else:
+                from sellbird.openrouter import api_key
+            return hashlib.sha256(api_key().encode()).digest(), self.model
         from sellbird.claude_runtime import fingerprint
         return fingerprint()
 
-    async def _start_usage_pause(self):
-        self._usage_limited_until = time.monotonic() + USAGE_LIMIT_PAUSE_SECONDS
-        until = time.time() + USAGE_LIMIT_PAUSE_SECONDS
-        resume = time.strftime("%H:%M UTC", time.gmtime(until))
+    async def _start_usage_pause(self, seconds: float | None = None):
+        delay = USAGE_LIMIT_PAUSE_SECONDS if seconds is None else seconds
+        self._usage_limited_until = time.monotonic() + delay
+        until = time.time() + delay
+        resume = time.strftime("%H:%M:%S UTC", time.gmtime(until))
         await self._record_status(
             "paused",
             f"{self.provider_label} usage limit reached for this plan; calls resume "
@@ -299,6 +397,10 @@ class Brain:
                 prompt, session_id=session_id, timeout=timeout,
                 max_retries=max_retries, agent=agent, task=task,
             )
+        if self.provider == "groq":
+            return await self._think_groq(prompt, timeout=timeout, agent=agent, task=task)
+        if self.provider == "openrouter":
+            return await self._think_openrouter(prompt, timeout=timeout, agent=agent, task=task)
 
         from sellbird import claude_runtime
 
@@ -441,6 +543,80 @@ class Brain:
             f"Last error: {str(last_error)[:200]}"
         )
         return ""
+
+    async def _think_groq(self, prompt: str, *, timeout: float, agent: str, task: str) -> str:
+        from sellbird.groq import DEFAULT_MODEL, GroqError, api_key, generate
+
+        problem = await self._groq_preflight()
+        if problem:
+            logger.warning("Groq call skipped: %s", problem)
+            return ""
+        try:
+            if not await self.state.reserve_groq_call(self.config.groq_daily_calls):
+                logger.warning("Groq local daily request limit reached.")
+                return ""
+        except Exception:
+            logger.error("Could not reserve a Groq request; check the database.")
+            return ""
+        try:
+            result = await asyncio.wait_for(
+                generate(prompt, key=api_key(), model=self.model or DEFAULT_MODEL,
+                         timeout=min(timeout, 120)), timeout=min(timeout, 120))
+        except asyncio.TimeoutError:
+            logger.warning("Groq request timed out.")
+            return ""
+        except GroqError as e:
+            logger.warning("Groq call failed: %s", e)
+            if e.kind in ("auth", "setup"):
+                await self._mark_unavailable(e)
+            elif e.kind == "usage_limit":
+                await self._start_usage_pause(e.retry_after)
+            return ""
+        try:
+            await self.state.record_usage_event(
+                agent=agent, task=task, model=result.model, provider="groq",
+                input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+                duration_ms=result.duration_ms, num_turns=1, source="groq_api")
+        except Exception:
+            logger.warning("Could not record Groq usage details.")
+        return result.text
+
+    async def _think_openrouter(self, prompt: str, *, timeout: float, agent: str, task: str) -> str:
+        from sellbird.openrouter import DEFAULT_MODEL, OpenRouterError, api_key, generate
+
+        problem = await self._openrouter_preflight()
+        if problem:
+            logger.warning("OpenRouter call skipped: %s", problem)
+            return ""
+        try:
+            if not await self.state.reserve_openrouter_call(self.config.openrouter_daily_calls):
+                logger.warning("OpenRouter local daily request limit reached.")
+                return ""
+        except Exception:
+            logger.error("Could not reserve an OpenRouter request; check the database.")
+            return ""
+        try:
+            result = await asyncio.wait_for(
+                generate(prompt, key=api_key(), model=self.model or DEFAULT_MODEL,
+                         timeout=min(timeout, 120)), timeout=min(timeout, 120))
+        except asyncio.TimeoutError:
+            logger.warning("OpenRouter request timed out.")
+            return ""
+        except OpenRouterError as e:
+            logger.warning("OpenRouter call failed: %s", e)
+            if e.kind in ("auth", "setup"):
+                await self._mark_unavailable(e)
+            elif e.kind == "usage_limit":
+                await self._start_usage_pause(e.retry_after)
+            return ""
+        try:
+            await self.state.record_usage_event(
+                agent=agent, task=task, model=result.model, provider="openrouter",
+                input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+                duration_ms=result.duration_ms, num_turns=1, source="openrouter_api")
+        except Exception:
+            logger.warning("Could not record OpenRouter usage details.")
+        return result.text
 
     async def _think_codex(
         self,
@@ -731,11 +907,14 @@ class Brain:
             return ""
         for key, value in kwargs.items():
             template = template.replace(f"{{{{{key}}}}}", str(value))
-        # Surface templating mistakes early instead of sending {{foo}} to Claude
-        leftover = re.findall(r"\{\{(\w+)\}\}", template)
+        # Writer prompts deliberately describe merge tags for the sender to fill
+        # later. Other unresolved variables can still indicate a template mistake.
+        leftover = set(re.findall(r"\{\{(\w+)\}\}", template))
+        if prompt_name == "writer":
+            leftover -= {"first_name", "company", "title"}
         if leftover:
             logger.warning(
-                f"Prompt '{prompt_name}' has unfilled variables: {sorted(set(leftover))}"
+                f"Prompt '{prompt_name}' has unfilled variables: {sorted(leftover)}"
             )
         return template
 

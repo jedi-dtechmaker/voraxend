@@ -1,0 +1,17 @@
+[Unit]
+Description=Voraxend private dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/voraxend
+ExecStart=%h/voraxend/.venv/bin/sellbird dashboard --host 127.0.0.1 --port 5555
+Restart=on-failure
+RestartSec=10
+UMask=0077
+# The dashboard prints its secret unlock URL to stdout at startup.
+StandardOutput=null
+
+[Install]
+WantedBy=default.target

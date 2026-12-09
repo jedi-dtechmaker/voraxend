@@ -70,6 +70,9 @@ class ICPConfig(BaseModel):
     company_size: str
     titles: list[str]
     geography: list[str]
+    # Collect local listings for review instead of running the usual
+    # domain-based prospecting strategies. It does not create email contacts.
+    local_business_discovery: bool = False
     # Role keywords that indicate a company is in-market right now (a company
     # hiring a "Head of Growth" is buying growth tooling). Empty → falls back
     # to `titles`. Used for careers-page scanning and job-board discovery.
@@ -696,7 +699,7 @@ class UsageConfig(BaseModel):
         return v
 
 
-BRAIN_PROVIDERS = ("claude", "codex")
+BRAIN_PROVIDERS = ("claude", "codex", "groq", "openrouter")
 CODEX_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
 # Model names are passed to a CLI, so they must look like a model name and
@@ -708,14 +711,17 @@ class BrainConfig(BaseModel):
     """Which subscription Sellbird thinks with.
 
     ``claude`` (default) runs Claude Code headless on your Claude plan.
-    ``codex`` runs Codex on your ChatGPT plan. There is never an automatic
-    fallback between them, and an explicit ``model`` only affects Sellbird —
+    ``codex`` runs Codex on your ChatGPT plan; ``groq`` and ``openrouter``
+    use hosted API models. There is never an automatic fallback between
+    providers, and an explicit ``model`` only affects Sellbird —
     your own Claude Code / Codex settings are never read or changed.
     """
 
     provider: str = "claude"
     model: str = ""  # empty = the provider's own default
     reasoning_effort: str = ""  # codex only; empty = model default
+    groq_daily_calls: int = Field(default=30, ge=1, le=10000)
+    openrouter_daily_calls: int = Field(default=50, ge=1, le=10000)
 
     @field_validator("provider", mode="before")
     @classmethod

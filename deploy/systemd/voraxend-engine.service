@@ -1,0 +1,15 @@
+[Unit]
+Description=Voraxend agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/voraxend
+ExecStart=%h/voraxend/.venv/bin/sellbird run
+Restart=on-failure
+RestartSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

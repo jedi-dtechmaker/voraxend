@@ -1099,6 +1099,9 @@ class OpenStreetMap(DiscoveryProvider):
         "attorney": ['office=lawyer'],
         "contractor": ['craft=builder', 'office=construction_company'],
         "landscap": ['craft=gardener', 'shop=garden_centre'],
+        "school": ['amenity=school'],
+        "restaurant": ['amenity=restaurant'],
+        "salon": ['shop=hairdresser', 'shop=beauty'],
         # Spanish terms
         "ferreter": ['shop=hardware', 'shop=doityourself'],
         "supermercado": ['shop=supermarket'],
@@ -1128,7 +1131,11 @@ class OpenStreetMap(DiscoveryProvider):
         database with plausible-looking junk is far worse than returning
         nothing.
         """
-        low = term.lower()
+        low = term.strip().lower()
+        # A general shop search includes every mapped kind of shop; more
+        # specific terms should continue to use their own mappings.
+        if low in {"shop", "shops"}:
+            return ["shop=*"]
         for needle, tags in self.TAG_MAP.items():
             if needle in low:
                 return tags
@@ -1147,10 +1154,12 @@ class OpenStreetMap(DiscoveryProvider):
                 f"listings or SERP provider for this one.")
         lat, lng, radius_km = (query.coordinate.split(",") + ["", "", ""])[:3]
         radius_m = int(float(radius_km or 25) * 1000)
+        selectors = [f'[{key}]' if value == '*' else f'[{key}={value}]'
+                     for key, value in (tag.split('=', 1) for tag in tags)]
         clauses = "".join(
-            f'node[{tag.split("=")[0]}={tag.split("=")[1]}](around:{radius_m},{lat},{lng});'
-            f'way[{tag.split("=")[0]}={tag.split("=")[1]}](around:{radius_m},{lat},{lng});'
-            for tag in tags
+            f'node{selector}(around:{radius_m},{lat},{lng});'
+            f'way{selector}(around:{radius_m},{lat},{lng});'
+            for selector in selectors
         )
         body = (f"[out:json][timeout:{self.SERVER_TIMEOUT}];({clauses});"
                 f"out center {query.limit};")
@@ -1526,6 +1535,7 @@ class DiscoveryReport:
     # forbidden. Folding them together would hide a do-not-contact list that
     # has grown too broad inside a number nobody questions.
     excluded: int = 0
+    website_filter_skipped: int = 0
     new_companies: int = 0
     known_companies: int = 0
     observations: int = 0
@@ -1542,6 +1552,7 @@ class DiscoveryReport:
             "actual_cost": round(self.actual_cost, 4),
             "found": self.found, "junk": self.junk,
             "excluded": self.excluded,
+            "website_filter_skipped": self.website_filter_skipped,
             "new_companies": self.new_companies,
             "known_companies": self.known_companies,
             "observations": self.observations,
@@ -1704,6 +1715,7 @@ async def run_discovery(
     queries: list[DiscoveryQuery] | None = None,
     max_spend: float = 1.0,
     dry_run: bool = False,
+    no_website_listed: bool = False,
 ) -> DiscoveryReport:
     """Discover businesses and record what was learned about them.
 
@@ -1718,6 +1730,8 @@ async def run_discovery(
     provider = PROVIDERS.get(provider_key)
     if provider is None:
         raise ValueError(f"unknown discovery provider: {provider_key!r}")
+    if no_website_listed and provider.kind != "listings":
+        raise ValueError("no-website-listed requires a listings provider")
 
     queries = queries or build_queries(config)
     if provider.needs_coordinates:
@@ -1811,6 +1825,21 @@ async def run_discovery(
                 report.found += len(found)
                 batch = []
                 for biz in found:
+                    if no_website_listed:
+                        # Missing in a listing is a lead for manual research,
+                        # not proof that the business has no website.
+                        if biz.has_website is not False or biz.domain or biz.website:
+                            report.website_filter_skipped += 1
+                            continue
+                        existing = None
+                        for external in (biz.external_id, *biz.alt_ids):
+                            if external:
+                                existing = await state.get_company_by_external_id(external)
+                                if existing:
+                                    break
+                        if existing and (existing.domain or existing.website):
+                            report.website_filter_skipped += 1
+                            continue
                     if query.preset == "hiring" and biz.domain and not is_junk(biz.domain):
                         # Judged on the host as found first: jobs.lever.co
                         # stripped would be lever.co, a vendor, not junk.

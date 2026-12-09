@@ -70,3 +70,13 @@ def test_the_homes_own_prompt_wins(tmp_path):
     (tmp_path / "prompts" / "writer.md").write_text("mine {{x}}")
     with use_home(Home.for_root(Path(tmp_path))):
         assert Brain(state=None).load_prompt("writer", x="1") == "mine 1"
+
+
+def test_writer_merge_tags_are_not_reported_as_missing_prompt_variables(tmp_path, caplog):
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "writer.md").write_text(
+        "{{first_name}} {{company}} {{title}} {{missing}}")
+    with use_home(Home.for_root(tmp_path)):
+        prompt = Brain(state=None).load_prompt("writer")
+    assert prompt == "{{first_name}} {{company}} {{title}} {{missing}}"
+    assert "unfilled variables: ['missing']" in caplog.text

@@ -100,6 +100,16 @@ INBOX_PREFERRED = ("owner", "office", "info", "contact", "contactus", "hello",
                    "inquiries", "enquiries", "admin", "support")
 MAX_PROSPECTS_PER_CYCLE = 25
 
+# Free volunteer map servers should not be queried on every heartbeat. Failed
+# attempts get a shorter retry interval without hammering an unavailable API.
+LOCAL_DISCOVERY_NEXT_KEY = "local_discovery:next_attempt_utc"
+LOCAL_DISCOVERY_PLACES_KEY = "local_discovery:places"
+LOCAL_DISCOVERY_LAST_PLACE_KEY = "local_discovery:last_place"
+LOCAL_DISCOVERY_SUCCESS_INTERVAL = 24 * 60 * 60
+LOCAL_DISCOVERY_ROTATION_INTERVAL = 2 * 60 * 60
+LOCAL_DISCOVERY_FAILURE_INTERVAL = 60 * 60
+LOCAL_DISCOVERY_RESULTS_PER_QUERY = 30
+
 # Hunter domain-searches per heartbeat. The monthly budget itself is shared
 # with email-pattern lookups and set by HUNTER_MONTHLY_SEARCHES (see
 # integrations/email_finder.py); this just paces it, since a heartbeat every
@@ -161,6 +171,10 @@ class Scout:
         """Main prospecting flow: find leads matching ICP."""
         logger.info("Scout: Starting prospecting cycle...")
 
+        if getattr(getattr(self.config, "icp", None), "local_business_discovery", False):
+            await self._discover_local_businesses()
+            return
+
         self.skills = self.brain.load_skills_for_agent("scout")
         self._queries_this_cycle = 0
         self._seen_prospect_keys = set()
@@ -208,6 +222,86 @@ class Scout:
             details={"prospects_found": prospects_found},
         )
         logger.info(f"Scout: Found {prospects_found} new prospects this cycle.")
+
+    async def _discover_local_businesses(self):
+        """Collect local listings lacking a recorded site for human review.
+
+        This mode does not invoke the usual company/contact strategies, and
+        cannot turn a listing into an email contact on its own.
+        """
+        from sellbird.collectors.discover import build_queries, resolve_coordinates, run_discovery
+
+        places = list(dict.fromkeys(
+            str(p).strip() for p in self.config.icp.geography if str(p).strip()))
+        if not places or any("," not in p for p in places):
+            logger.warning("Scout: local business discovery needs a city and country "
+                           "in icp.geography, such as 'Lagos, Nigeria'.")
+            return
+        if not self.config.icp.industries:
+            logger.warning("Scout: local business discovery needs business categories "
+                           "in icp.industries.")
+            return
+
+        now = datetime.now(timezone.utc).timestamp()
+        places_snapshot = json.dumps(places, ensure_ascii=False)
+        previous_places = await self.state.get_setting(LOCAL_DISCOVERY_PLACES_KEY)
+        previous = await self.state.get_setting(LOCAL_DISCOVERY_NEXT_KEY)
+        try:
+            next_attempt = float(previous or 0)
+        except (TypeError, ValueError):
+            next_attempt = 0
+        # A changed list should be searched promptly, even when the old list's
+        # daily schedule has not elapsed. Existing single-city installations
+        # retain their deadline the first time this setting is introduced.
+        if previous_places != places_snapshot:
+            if previous_places or len(places) > 1:
+                next_attempt = 0
+            await self.state.set_setting(LOCAL_DISCOVERY_PLACES_KEY, places_snapshot)
+        if next_attempt > now:
+            logger.info("Scout: local business discovery is waiting for its next scheduled run.")
+            return
+
+        last_place = await self.state.get_setting(LOCAL_DISCOVERY_LAST_PLACE_KEY)
+        if last_place in places:
+            place = places[(places.index(last_place) + 1) % len(places)]
+        else:
+            place = places[0]
+
+        # Persist a failure backoff *before* network access, even if the cycle
+        # is cancelled or the process exits halfway through a request. Record
+        # the selected city too: a bad city cannot block the rest indefinitely.
+        await self.state.set_setting(LOCAL_DISCOVERY_NEXT_KEY,
+                                     str(now + LOCAL_DISCOVERY_FAILURE_INTERVAL))
+        await self.state.set_setting(LOCAL_DISCOVERY_LAST_PLACE_KEY, place)
+        logger.info("Scout: looking for local businesses around %s.", place)
+        try:
+            queries = await resolve_coordinates(
+                self.state, build_queries(self.config, cities=[place],
+                                          limit=LOCAL_DISCOVERY_RESULTS_PER_QUERY))
+            if not queries or any(not query.coordinate for query in queries):
+                logger.warning("Scout: %s could not be located for local discovery; "
+                               "check the city and country. Next attempt in at least one hour.", place)
+                return
+            report = await run_discovery(self.state, self.config, "osm", queries,
+                                         no_website_listed=True)
+        except Exception as exc:
+            logger.warning("Scout: local business discovery around %s failed; "
+                           "next attempt in at least one hour: %s", place, exc)
+            return
+        if report.errors or report.stopped or not report.queries_succeeded:
+            logger.warning("Scout: local business discovery around %s did not complete; "
+                           "next attempt in at least one hour. %s", place,
+                           "; ".join(report.errors) or
+                           report.stopped or "No queries succeeded.")
+            return
+        await self.state.set_setting(LOCAL_DISCOVERY_NEXT_KEY,
+                                     str(datetime.now(timezone.utc).timestamp() +
+                                         (LOCAL_DISCOVERY_ROTATION_INTERVAL if len(places) > 1
+                                          else LOCAL_DISCOVERY_SUCCESS_INTERVAL)))
+        logger.info("Scout: local discovery around %s saved %d new businesses with no website "
+                    "listed, and found %d already known. Listings need review; "
+                    "no email contacts were created.",
+                    place, report.new_companies, report.known_companies)
 
     # ── Do-not-contact ──
 
@@ -640,6 +734,9 @@ class Scout:
                 break
             await record_hunter_search(self.state)
             people = await hunter_domain_people(domain, api_key)
+            if people is None:
+                logger.warning("Scout: Hunter could not check a company; it remains eligible for retry.")
+                continue
             try:
                 await self.state.mark_prospects_checked(company["id"])
             except Exception as e:

@@ -11,12 +11,13 @@ Two files, both plain text.
 ```yaml
 persona:      { name, company, role, email, tone }
 product:      { name, description, pricing, key_benefits, objection_responses, offer }
-icp:          { industries, titles, company_size, geography, hiring_signals, geo_coordinates }
+icp:          { industries, titles, company_size, geography, hiring_signals, geo_coordinates, local_business_discovery }
 channels:
   email:      { provider: gmail | microsoft | smtp | instantly, max_daily_sends, per_inbox_daily_cap,
                 require_approval, send_to_risky, min_write_score, max_bounce_rate, follow_ups, warmup, send_window, signature }
 usage:        { max_daily_claude_percent, heartbeat_interval_minutes, quiet_hours }
-brain:        { provider: claude | codex, model, reasoning_effort }   # optional; claude by default
+brain:        { provider: claude | codex | groq | openrouter, model, reasoning_effort,
+                groq_daily_calls, openrouter_daily_calls }  # optional; claude by default
 writer:       { humanizer, site_facts, require_tip }   # optional; humanizer true adds one editing pass per batch using ~/.claude/skills/humanizer/SKILL.md
               # site_facts (default true): the Writer sees what the free homepage signals found (no structured data,
               # a stale or very small site, AI crawlers blocked) so an email can name one concrete thing to change.
@@ -37,7 +38,19 @@ sequence, so Claude calls and sends go to the best matches first.
 
 `max_daily_claude_percent` caps whichever subscription `brain.provider` uses (the name predates Codex support).
 
+For hosted AI providers, see [Groq](groq.md) or [OpenRouter](openrouter.md).
+
 If `sellbird.local.yaml` exists it wins. It's gitignored, so a fork can carry real product configuration while the tracked `sellbird.yaml` stays a template — nobody publishes their positioning and pricing by accident.
+
+`icp.local_business_discovery: true` searches OpenStreetMap for businesses
+with no website listed, using each `icp.geography` entry as a city and country.
+With multiple cities it searches one city per run, at least two hours apart;
+with one city it waits a day between successful runs. A failed attempt waits at
+least an hour, then moves to the next city. Changing the city list starts the
+updated rotation promptly. By default each search uses a 40 km radius around
+the city centre, not the whole state. Map data can be incomplete: no website
+listed does not prove a business lacks a website. The listings need review and
+do not automatically produce email contacts.
 
 ### Commands
 

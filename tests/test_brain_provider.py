@@ -369,7 +369,9 @@ async def test_existing_usage_rows_become_claude(tmp_path):
     assert await sm.get_usage_today("codex") == 0
     summary = await sm.get_state_summary()
     assert summary["usage_today"] == 7
-    assert summary["usage_today_by_provider"] == {"claude": 7, "codex": 0}
+    assert summary["usage_today_by_provider"] == {
+        "claude": 7, "codex": 0, "groq": 0, "openrouter": 0,
+    }
     with pytest.raises(ValueError):
         await sm.record_usage_event(provider="gemini")
 
@@ -610,6 +612,23 @@ def _render_js(func: str, data, helpers=("escHtml", "formatDate")) -> str:
 
 def _render_quota_card(data) -> str:
     return _render_js("quotaCardHtml", data)
+
+
+def test_dashboard_openrouter_usage_is_labelled_correctly(client, monkeypatch):
+    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(provider="openrouter"))
+    state = StateManager(str(client.db_path))
+    asyncio.run(state.increment_usage("openrouter"))
+    stats = client.get("/api/stats").json()
+    assert stats["brain_provider"] == "openrouter"
+    assert stats["openrouter_calls_today"] == 1
+    chips = _render_js("brainCallChips", stats)
+    assert "OpenRouter calls today <b>1</b>" in chips
+    assert "Claude calls today" not in chips
+
+    usage = client.get("/api/usage").json()
+    assert usage["quota_provider"] == "openrouter"
+    card = _render_quota_card(usage)
+    assert "OpenRouter usage" in card and "Claude" not in card
 
 
 def test_paused_brain_is_visible_on_the_dashboard(client, monkeypatch):

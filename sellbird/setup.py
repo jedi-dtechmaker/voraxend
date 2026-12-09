@@ -184,12 +184,14 @@ async def _test_claude(brain: Brain) -> bool:
 
 
 def _ask_brain_config() -> BrainConfig:
-    """Ask which subscription Sellbird thinks with. Claude is the default."""
-    _print_sellbird("I think with an AI subscription you already pay for:")
+    """Ask which AI provider Sellbird should use."""
+    _print_sellbird("Choose an AI provider:")
     print("    claude — your Claude plan, via Claude Code (default)")
     print("    codex  — your ChatGPT plan, via the Codex CLI")
+    print("    groq   — hosted models through a Groq API key")
+    print("    openrouter — hosted free models through an OpenRouter API key")
     while True:
-        provider = _ask("Which one? (claude/codex)", default="claude").lower()
+        provider = _ask("Which one? (claude/codex/groq/openrouter)", default="claude").lower()
         if provider == "codex":
             from sellbird.codex import CodexError, require_supported_platform
             try:
@@ -197,9 +199,9 @@ def _ask_brain_config() -> BrainConfig:
             except CodexError as e:
                 print(f"    ({e})")
                 continue
-        if provider in ("claude", "codex"):
+        if provider in ("claude", "codex", "groq", "openrouter"):
             break
-        print("    (type claude or codex)")
+        print("    (type claude, codex, groq or openrouter)")
     if provider == "codex":
         from sellbird.codex import SUGGESTED_MODEL
         print(f"    {SUGGESTED_MODEL} is the Codex model Sellbird has verified as text-only")
@@ -207,6 +209,18 @@ def _ask_brain_config() -> BrainConfig:
     while True:
         if provider == "codex":
             model = _ask("Model", default=SUGGESTED_MODEL, required=False)
+        elif provider == "groq":
+            from sellbird.groq import ALLOWED_MODELS, DEFAULT_MODEL
+            model = _ask("Model", default=DEFAULT_MODEL, required=False) or DEFAULT_MODEL
+            if model not in ALLOWED_MODELS:
+                print("    (choose a supported Groq text model; see docs/groq.md)")
+                continue
+        elif provider == "openrouter":
+            from sellbird.openrouter import DEFAULT_MODEL, is_free_model
+            model = _ask("Free model", default=DEFAULT_MODEL, required=False) or DEFAULT_MODEL
+            if not is_free_model(model):
+                print("    (choose openrouter/free or a model ending in :free; see docs/openrouter.md)")
+                continue
         else:
             model = _ask("Model (leave blank for the default)", required=False)
         try:
@@ -294,12 +308,42 @@ class SetupWizard:
         await self._print_summary()
 
     async def _check_prerequisites(self):
-        """Pick the brain provider and verify its CLI is installed and working."""
+        """Pick the brain provider and check its prerequisites."""
         self.brain_config = _ask_brain_config()
         if self.brain_config.provider == "codex":
             await self._check_codex()
+        elif self.brain_config.provider == "groq":
+            self._check_groq()
+        elif self.brain_config.provider == "openrouter":
+            self._check_openrouter()
         else:
             await self._check_claude()
+
+    def _check_groq(self):
+        from sellbird.groq import api_key
+
+        print("\n  Checking Groq API key...", end=" ")
+        if api_key():
+            print("✓ Key present (not verified)")
+        else:
+            print("✗ Missing")
+            _print_sellbird("Add GROQ_API_KEY to .env before training or running Sellbird.")
+            if not _ask_yes_no("Continue anyway?", default=False):
+                raise SystemExit(1)
+        self._check_python_packages()
+
+    def _check_openrouter(self):
+        from sellbird.openrouter import api_key
+
+        print("\n  Checking OpenRouter API key...", end=" ")
+        if api_key():
+            print("✓ Key present (not verified)")
+        else:
+            print("✗ Missing")
+            _print_sellbird("Add OPENROUTER_API_KEY to .env before training or running Sellbird.")
+            if not _ask_yes_no("Continue anyway?", default=False):
+                raise SystemExit(1)
+        self._check_python_packages()
 
     async def _check_claude(self):
         # Check Claude CLI
@@ -642,9 +686,10 @@ class SetupWizard:
         _print_sellbird("Last thing — a few settings for how I operate.\n")
 
         # Usage limit
-        print("  I track my own Claude usage so I don't eat your whole daily quota.")
+        print("  I track usage to limit calls to your AI provider.")
         usage_pct = _ask(
-            "Max % of daily Claude usage I can consume",
+            "Max % of daily Claude usage I can consume" if self.brain_config.provider == "claude"
+            else "Claude usage percentage (used if you switch to Claude)",
             default="80",
         )
         try:
@@ -926,10 +971,18 @@ class SetupWizard:
 """)
 
         # Show what's configured
+        if self.brain_config.provider == "openrouter":
+            from sellbird.openrouter import api_key
+            brain_name, brain_ready = "OpenRouter API key present (not verified)", bool(api_key())
+        elif self.brain_config.provider == "groq":
+            from sellbird.groq import api_key
+            brain_name, brain_ready = "Groq API key present (not verified)", bool(api_key())
+        elif self.brain_config.provider == "codex":
+            brain_name, brain_ready = "Codex CLI (ChatGPT plan)", _check_codex_cli()
+        else:
+            brain_name, brain_ready = "Claude Code CLI", _check_claude_cli()
         checks = {
-            ("Codex CLI (ChatGPT plan)" if self.brain_config.provider == "codex"
-             else "Claude Code CLI"): (_check_codex_cli() if self.brain_config.provider == "codex"
-                                      else _check_claude_cli()),
+            brain_name: brain_ready,
             "Instantly API": bool(self.env_vars.get("INSTANTLY_API_KEY")),
             "LinkedIn": bool(self.env_vars.get("LINKEDIN_EMAIL")),
             "Cloudflare Crawl": bool(self.env_vars.get("CLOUDFLARE_ACCOUNT_ID")),

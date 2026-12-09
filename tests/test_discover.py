@@ -1199,6 +1199,32 @@ async def test_osm_maps_the_trades_it_does_know():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("term", "selectors"), [
+    ("Schools", ["[amenity=school]"]),
+    ("Restaurants", ["[amenity=restaurant]"]),
+    ("Salons", ["[shop=hairdresser]", "[shop=beauty]"]),
+    ("Shops", ["[shop]"]),
+])
+async def test_osm_searches_local_business_categories(term, selectors):
+    seen = []
+
+    def handler(request):
+        seen.append(request.content.decode())
+        return httpx.Response(200, json={"elements": [{
+            "type": "node", "id": 12, "tags": {"name": "Local Business"},
+        }]})
+
+    async with _client(handler) as client:
+        businesses = await D.OpenStreetMap().fetch(client, {}, D.DiscoveryQuery(
+            term=term, location="Example City", coordinate="6.5,3.4,10"))
+
+    for selector in selectors:
+        assert f"node{selector}(around:10000,6.5,3.4);" in seen[0]
+        assert f"way{selector}(around:10000,6.5,3.4);" in seen[0]
+    assert businesses[0].has_website is False
+
+
+@pytest.mark.asyncio
 async def test_an_unmappable_term_is_reported_not_silently_skipped(
         state, config, register, monkeypatch):
     """The run must surface why a query produced nothing."""

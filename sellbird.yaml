@@ -1,3 +1,8 @@
+brain:
+  provider: groq
+  model: qwen/qwen3.8-27b
+  groq_daily_calls: 30
+
 persona:
   name: "Alex"
   company: "Your Company"
@@ -47,7 +52,7 @@ icp:
 channels:
   email:
     enabled: true
-    provider: "gmail"          # gmail (recommended) | microsoft | smtp | instantly
+    provider: "smtp"          # gmail (recommended) | microsoft | smtp | instantly
     max_daily_sends: 50
     require_approval: true      # native: review in Outbox; Instantly: sending held
     # link_domains: ["mainsite.com"]   # your own sites besides the sending

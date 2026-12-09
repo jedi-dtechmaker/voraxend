@@ -254,7 +254,7 @@ class SmtpImapProvider(MailProvider):
         loop = asyncio.get_event_loop()
 
         def _imap_check():
-            conn = imaplib.IMAP4_SSL(self.imap_host, self.imap_port)
+            conn = imaplib.IMAP4_SSL(self.imap_host, self.imap_port, timeout=15)
             try:
                 conn.login(self.imap_user, self.imap_pass)
             finally:
