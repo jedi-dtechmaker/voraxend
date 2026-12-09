@@ -95,6 +95,13 @@ function authFetch(path, opts) {
   if (!url) return Promise.reject(new Error('refusing to send the dashboard token off-origin'));
   const o = Object.assign({}, opts || {});
   const headers = new Headers(o.headers || {});
+  // Some reverse proxies forward an empty mutation with chunked encoding.
+  // Declare JSON so the dashboard guard accepts the empty request while still
+  // rejecting non-JSON bodies and retaining all origin and token checks.
+  const method = (o.method || 'GET').toUpperCase();
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && o.body == null && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
   const token = authToken();
   if (token) headers.set('Authorization', 'Bearer ' + token);
   o.headers = headers;

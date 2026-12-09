@@ -1,4 +1,7 @@
+import shutil
+import subprocess
 import unittest
+from pathlib import Path
 
 from deploy.enzonic.gateway import TunnelGateway
 from sellbird.dashboard_auth import DashboardGuard
@@ -69,6 +72,37 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                    (b'authorization', b'Bearer test-token-only'),
                    (b'content-length', b'3'), (b'content-type', b'text/plain')]
         self.assertEqual((await self.request(headers=headers, method='POST'))[0]['status'], 415)
+
+    async def test_empty_mutation_forwarded_as_chunked_is_accepted_with_json_header(self):
+        headers = [(b'host', b'test.enzonic.dev'), (b'x-forwarded-proto', b'https'),
+                   (b'authorization', b'Bearer test-token-only'),
+                   (b'transfer-encoding', b'chunked'), (b'content-type', b'application/json')]
+        self.assertEqual((await self.request(headers=headers, path='/api/sending/resume', method='POST'))[0]['status'], 200)
+        self.assertEqual((await self.request(headers=headers[:-1], path='/api/sending/resume', method='POST'))[0]['status'], 415)
+
+
+class BrowserTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'Node.js is needed to check browser requests')
+    def test_bodyless_mutations_declare_json_without_overwriting_existing_content_types(self):
+        auth_js = Path(__file__).resolve().parent.parent / 'sellbird/web/auth.js'
+        script = r'''
+const assert = require('assert');
+const calls = [];
+globalThis.window = {location: {origin: 'https://test.enzonic.dev', hash: ''}};
+globalThis.sessionStorage = {getItem: () => null};
+globalThis.fetch = (url, opts) => {calls.push(opts); return Promise.resolve({});};
+eval(require('fs').readFileSync(process.argv[1], 'utf8') + ';globalThis.callAuthFetch = authFetch;');
+(async () => {
+  await callAuthFetch('/api/sending/resume', {method:'POST'});
+  assert.equal(calls.at(-1).headers.get('content-type'), 'application/json');
+  assert.equal(calls.at(-1).body, undefined);
+  await callAuthFetch('/api/status');
+  assert.equal(calls.at(-1).headers.get('content-type'), null);
+  await callAuthFetch('/api/test', {method:'POST', headers:{'Content-Type':'text/plain'}, body:'hello'});
+  assert.equal(calls.at(-1).headers.get('content-type'), 'text/plain');
+})();
+'''
+        subprocess.run(['node', '-e', script, str(auth_js)], check=True, capture_output=True, text=True)
 
 
 if __name__ == '__main__':
