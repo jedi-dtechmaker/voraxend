@@ -6,6 +6,8 @@ explicitly resumed by the operator after the hosted dashboard is available.
 
 import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 
@@ -29,7 +31,21 @@ def main() -> None:
     print('Migration verified; sending is paused. Starting Voraxend.', flush=True)
     from sellbird.main import main as run_engine
 
-    run_engine()
+    probe_path = root / 'probe.py'
+    probe = None
+    try:
+        if probe_path.is_file():
+            probe = subprocess.Popen([sys.executable, '-u', str(probe_path)], cwd=root)
+            print('Public connection probe started; the dashboard is not enabled.', flush=True)
+        run_engine()
+    finally:
+        if probe is not None and probe.poll() is None:
+            probe.terminate()
+            try:
+                probe.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                probe.kill()
+                probe.wait()
 
 
 if __name__ == '__main__':
