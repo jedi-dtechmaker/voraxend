@@ -1298,6 +1298,7 @@ async function loadDiscoverProviders() {
   }).join('') + '</div>';
 
   const running = data.running;
+  renderAutomaticDiscovery(data.local_discovery);
   // Reading sites can't be stopped part-way; only a discovery run can.
   document.getElementById('disc-stop').style.display = running && data.running_kind !== 'profile' ? '' : 'none';
   renderProfileCard(data.unprofiled || 0, running);
@@ -1313,6 +1314,19 @@ async function loadDiscoverProviders() {
     showToast(data.running_kind === 'profile' ? 'Finished reading websites.' : 'Discovery finished.', 'success');
   }
   renderDiscoverResult(data.last_report, running);
+}
+
+function renderAutomaticDiscovery(status) {
+  const el = document.getElementById('discover-automatic');
+  if (!el) return;
+  if (!status) { el.innerHTML = ''; return; }
+  const next = Number(status.next_after || 0);
+  const when = next > Date.now() / 1000 ? new Date(next * 1000).toLocaleString() : 'the next eligible cycle';
+  el.innerHTML = '<div class="card"><h2>Automatic local search</h2>' +
+    '<p>Last city attempted: ' + escHtml(status.last_place || 'None yet') + '. Next search no earlier than ' +
+    escHtml(when) + ', while Voraxend is running and outside quiet hours.</p>' +
+    '<p>Businesses appear under Companies. An email is a separate, unverified contact when present in a listing.</p>' +
+    '<button class="btn btn-secondary btn-sm" onclick="goTab(\'companies\')">View companies</button></div>';
 }
 
 function pickProvider(key) {
@@ -1450,9 +1464,12 @@ function renderDiscoverResult(report, running) {
       stat('Already known', report.known_companies || 0) +
       stat('Observations', report.observations || 0) +
       stat('Filtered as junk', report.junk || 0) +
+      (report.no_website_listed ? stat('Listed emails (unverified)', report.listed_contacts || 0) : '') +
       (report.profiled_companies ? stat('Websites read', report.profiled_companies) : '') +
       stat('Actual cost', report.actual_cost ? '$' + report.actual_cost.toFixed(4) : 'free') +
     '</div>' +
+    (report.no_website_listed ? '<p class="muted">No website was listed in the source; that does not prove the business has no website. Listed emails are unverified and cannot be sent automatically.</p>' : '') +
+    (report.new_companies ? '<button class="btn btn-secondary btn-sm" onclick="goTab(\'companies\')">View companies</button>' : '') +
     (report.stopped ? '<div class="test-result error" style="margin-top:14px">' +
       'Stopped early: ' + escHtml(report.stopped) + '</div>' : '') +
     ((report.errors || []).length
@@ -2540,7 +2557,9 @@ async function loadCompanies() {
   const el = document.getElementById('companies-list');
   const data = await api('/api/companies');
   if (!data) { el.innerHTML = offlineState(); return; }
-  _companies = data;
+  // Discovery adds companies independently of people; show fresh additions
+  // first so they do not disappear behind older, higher-fit companies.
+  _companies = data.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
   if (!data.length) {
     el.innerHTML = emptyState(icon('companies'), 'No companies yet',
       'Confirm your <b>Signals</b>, then <b>Find businesses</b>, both under Set up. ' +

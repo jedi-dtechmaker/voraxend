@@ -356,6 +356,7 @@ class Business:
     name: str = ""
     domain: str = ""
     website: str = ""
+    email: str = ""                 # explicitly published on a listing, never guessed
     phone: str = ""
     address: str = ""
     location: str = ""
@@ -389,6 +390,7 @@ class DiscoveryQuery:
     depth: int = 30                  # SERP depth; ignored by listings providers
     limit: int = 100                 # max records to take from one query
     preset: str = ""                 # PRESETS key that built it, if any
+    no_website_listed: bool = False  # provider-side filtering where supported
 
     def keyword(self) -> str:
         return f"{self.term} {self.location}".strip()
@@ -1156,9 +1158,13 @@ class OpenStreetMap(DiscoveryProvider):
         radius_m = int(float(radius_km or 25) * 1000)
         selectors = [f'[{key}]' if value == '*' else f'[{key}={value}]'
                      for key, value in (tag.split('=', 1) for tag in tags)]
+        # Apply the name and website filters *before* Overpass caps results.
+        # Otherwise the first 30 can all be unnamed or have websites, while
+        # qualifying businesses later in the area are never returned.
+        wanted = '["name"][!"website"][!"contact:website"]' if query.no_website_listed else ''
         clauses = "".join(
-            f'node{selector}(around:{radius_m},{lat},{lng});'
-            f'way{selector}(around:{radius_m},{lat},{lng});'
+            f'node{selector}{wanted}(around:{radius_m},{lat},{lng});'
+            f'way{selector}{wanted}(around:{radius_m},{lat},{lng});'
             for selector in selectors
         )
         body = (f"[out:json][timeout:{self.SERVER_TIMEOUT}];({clauses});"
@@ -1171,6 +1177,7 @@ class OpenStreetMap(DiscoveryProvider):
         headers = {"User-Agent": "Sellbird/0.1 (open-source sales agent; "
                                  "github.com/ethanplusai/sellbird)"}
         r = None
+        payload = None
         for i, endpoint in enumerate(self.ENDPOINTS):
             if i:
                 await asyncio.sleep(self.BACKOFF)
@@ -1181,10 +1188,25 @@ class OpenStreetMap(DiscoveryProvider):
             except httpx.HTTPError as e:
                 logger.warning("osm: %s unreachable (%s)", endpoint, e)
                 continue
-            if r.status_code not in self.RETRY_STATUSES:
-                break
-            logger.warning("osm: %s is throttling or down (%s) — trying the "
-                           "next mirror", endpoint, r.status_code)
+            if r.status_code in self.RETRY_STATUSES:
+                logger.warning("osm: %s is throttling or down (%s) — trying the "
+                               "next mirror", endpoint, r.status_code)
+                continue
+            r.raise_for_status()
+            try:
+                payload = r.json()
+            except ValueError:
+                payload = None
+            # Some endpoints return HTTP 200 with an error JSON instead of an
+            # Overpass result. Never report that as a successful empty search.
+            problem = str(payload.get("error") or payload.get("remark") or "") if isinstance(payload, dict) else ""
+            if "banned" in problem.lower():
+                raise ProviderExhausted("OpenStreetMap source denied queries (ban). "
+                                        "Check provider access or use another authorized source.")
+            if problem or not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
+                logger.warning("osm: %s returned an error or incomplete response — trying the next mirror", endpoint)
+                continue
+            break
         else:
             raise RuntimeError(
                 "Every public Overpass mirror is unavailable or throttling "
@@ -1192,10 +1214,8 @@ class OpenStreetMap(DiscoveryProvider):
                 "minutes and re-run, or use a paid provider for bulk work.")
         if r is None:
             raise RuntimeError("Could not reach any Overpass mirror.")
-        r.raise_for_status()
-
         out = []
-        for el in r.json().get("elements") or []:
+        for el in payload["elements"]:
             tags = el.get("tags") or {}
             name = tags.get("name") or ""
             if not name:
@@ -1207,6 +1227,7 @@ class OpenStreetMap(DiscoveryProvider):
                 name=name,
                 domain=normalize_domain(site),
                 website=site,
+                email=tags.get("email") or tags.get("contact:email") or "",
                 phone=tags.get("phone") or tags.get("contact:phone") or "",
                 address=" ".join(x for x in (tags.get("addr:housenumber"),
                                              tags.get("addr:street")) if x),
@@ -1523,6 +1544,7 @@ class DiscoveryReport:
     """What a run did — the honest version, including what it skipped."""
 
     provider: str = ""
+    no_website_listed: bool = False
     queries: int = 0
     queries_ran: int = 0     # attempted provider requests
     queries_succeeded: int = 0
@@ -1538,6 +1560,7 @@ class DiscoveryReport:
     website_filter_skipped: int = 0
     new_companies: int = 0
     known_companies: int = 0
+    listed_contacts: int = 0
     observations: int = 0
     run_id: str = ""
     errors: list[str] = field(default_factory=list)
@@ -1546,6 +1569,7 @@ class DiscoveryReport:
     def as_dict(self) -> dict:
         return {
             "provider": self.provider, "queries": self.queries,
+            "no_website_listed": self.no_website_listed,
             "queries_ran": self.queries_ran,
             "queries_succeeded": self.queries_succeeded,
             "estimated_cost": round(self.estimated_cost, 4),
@@ -1555,6 +1579,7 @@ class DiscoveryReport:
             "website_filter_skipped": self.website_filter_skipped,
             "new_companies": self.new_companies,
             "known_companies": self.known_companies,
+            "listed_contacts": self.listed_contacts,
             "observations": self.observations,
             "run_id": self.run_id, "errors": self.errors,
             "stopped": self.stopped,
@@ -1736,7 +1761,8 @@ async def run_discovery(
     queries = queries or build_queries(config)
     if provider.needs_coordinates:
         queries = await resolve_coordinates(state, queries)
-    report = DiscoveryReport(provider=provider_key, queries=len(queries))
+    report = DiscoveryReport(provider=provider_key, queries=len(queries),
+                             no_website_listed=no_website_listed)
     report.estimated_cost = provider.estimate(queries)
 
     if dry_run:
@@ -1804,7 +1830,9 @@ async def run_discovery(
                     provider.last_error = provider.stop_reason = ""
                     provider.complete = True
                     provider.remaining_budget = max(0.0, max_spend - report.actual_cost)
-                    found = await provider.fetch(client, env, query)
+                    provider_query = (replace(query, no_website_listed=True)
+                                      if no_website_listed and provider.key == "osm" else query)
+                    found = await provider.fetch(client, env, provider_query)
                     report.queries_succeeded += 1
                 except ProviderExhausted as e:
                     logger.warning("discover: %s stopped: %s", provider_key, e)
@@ -1868,6 +1896,13 @@ async def run_discovery(
                             report.known_companies += 1
                         company_ids[ident] = company_id
                     company_id = company_ids[ident]
+                    if first and no_website_listed and provider.key == "osm" and biz.email:
+                        try:
+                            if await _record_listing_contact(state, biz, company_id, do_not_contact):
+                                report.listed_contacts += 1
+                        except Exception as exc:
+                            logger.warning("discover: could not record listing contact (%s)",
+                                           type(exc).__name__)
                     phrase = biz.keyword or query.keyword()
                     for code, value in zip(RANK_CODES, _rank_tuple(biz)):
                         if value is not None:
@@ -1931,6 +1966,33 @@ async def run_discovery(
                                records=report.new_companies,
                                cost_usd=report.actual_cost, error=str(e))
     return report
+
+
+async def _record_listing_contact(state, biz: Business, company_id: str, do_not_contact) -> bool:
+    """Keep a single listed email as an unverified contact, never as a person.
+
+    OSM is crowd-sourced: a listed address might be stale or belong to an
+    individual. It is never guessed, marked verified, or sent automatically.
+    """
+    from sellbird.gate import EMAIL_RE, do_not_contact_match
+    from sellbird.models import Prospect
+    from sellbird.models.prospect import COMPANY_INBOX_SOURCE
+
+    email = (biz.email or "").strip().lower()
+    if not EMAIL_RE.fullmatch(email) or do_not_contact_match(email, do_not_contact):
+        return False
+    if await state.get_prospect_by_email(email):
+        return False
+    contact = Prospect(
+        email=email, email_status="guess", email_verified=False,
+        company=biz.name, company_id=company_id,
+        title="Listed business contact", industry=biz.category,
+        source=COMPANY_INBOX_SOURCE, source_url=biz.source_url,
+        personalization_notes="Email appears on a public OpenStreetMap listing; "
+                              "its ownership and deliverability are unverified.",
+    )
+    await state.add_prospect(contact)
+    return True
 
 
 async def _upsert(state, biz: Business, query: DiscoveryQuery) -> tuple[str, bool]:

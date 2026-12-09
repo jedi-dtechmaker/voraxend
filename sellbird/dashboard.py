@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import ipaddress
+import importlib.util
 import json
 import logging
 import os
@@ -270,8 +271,11 @@ async def get_setup_status():
     # 1. Venv
     checks.append({
         "id": "venv", "label": "Install Sellbird",
-        # An installed app (pipx) has no checkout venv to make.
-        "done": (not is_checkout(PACKAGE_ROOT)) or (PACKAGE_ROOT / ".venv").is_dir(),
+        # Containers may install dependencies into the image or user site
+        # without a checkout-local .venv. Check that core packages are usable.
+        "done": ((not is_checkout(PACKAGE_ROOT)) or (PACKAGE_ROOT / ".venv").is_dir()
+                 or all(importlib.util.find_spec(name) is not None for name in
+                        ("yaml", "dotenv", "httpx", "aiosqlite", "pydantic", "fastapi", "uvicorn"))),
         "required": True,
         "help": "Run: python3 -m venv .venv && source .venv/bin/activate && pip install -e .",
     })
@@ -3743,15 +3747,39 @@ def _discovery_queries(body: dict, config):
     )
 
 
+def _local_discovery_filter(config, provider) -> bool:
+    """Keep manual discovery aligned with the user's local-business mode."""
+    enabled = bool(getattr(getattr(config, "icp", None), "local_business_discovery", False))
+    if enabled and provider.kind != "listings":
+        raise ValueError("Local-business mode needs a listings source such as OpenStreetMap "
+                         "to find businesses with no website listed.")
+    return enabled
+
+
 @app.get("/api/discover/providers")
 async def get_discovery_providers():
     """What each source does, what it costs, and whether it's ready to use."""
     try:
         from sellbird.collectors.discover import DEFAULT_PROVIDER, provider_menu
-        from sellbird.config import load_env
+        from sellbird.config import load_config, load_env
 
         state = _state()
         await state.init_db()
+        local_discovery = None
+        try:
+            if getattr(load_config().icp, "local_business_discovery", False):
+                from sellbird.agents.scout import LOCAL_DISCOVERY_LAST_PLACE_KEY, LOCAL_DISCOVERY_NEXT_KEY
+                next_attempt = await state.get_setting(LOCAL_DISCOVERY_NEXT_KEY)
+                try:
+                    next_timestamp = float(next_attempt or 0)
+                except (TypeError, ValueError):
+                    next_timestamp = 0
+                local_discovery = {
+                    "last_place": await state.get_setting(LOCAL_DISCOVERY_LAST_PLACE_KEY) or "",
+                    "next_after": next_timestamp,
+                }
+        except Exception as e:
+            logger.warning("Local discovery schedule unavailable: %s", type(e).__name__)
         return {
             "providers": provider_menu(load_env().model_dump()),
             "default": DEFAULT_PROVIDER,
@@ -3761,6 +3789,7 @@ async def get_discovery_providers():
             "running_kind": _discovery_kind,
             "unprofiled": await state.count_companies_needing_profile(),
             "last_report": _discovery_report,
+            "local_discovery": local_discovery,
         }
     except Exception as e:
         logger.exception("discovery providers failed")
@@ -3781,7 +3810,9 @@ async def estimate_discovery(request: Request):
                                 status_code=400)
 
         try:
-            queries = _discovery_queries(body, load_config())
+            config = load_config()
+            _local_discovery_filter(config, PROVIDERS[provider])
+            queries = _discovery_queries(body, config)
         except ValueError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
         return {
@@ -3821,6 +3852,7 @@ async def start_discovery(request: Request):
 
         config = load_config()
         try:
+            no_website_listed = _local_discovery_filter(config, PROVIDERS[provider])
             queries = _discovery_queries(body, config)
         except ValueError as e:
             return JSONResponse({"success": False, "message": str(e)}, status_code=400)
@@ -3840,7 +3872,8 @@ async def start_discovery(request: Request):
                 # Discovery chains straight into profiling: reading the sites
                 # is free, and it is what makes the results worth anything.
                 result = await run_prospecting(state, config, provider, queries,
-                                               max_spend=max_spend)
+                                               max_spend=max_spend,
+                                               no_website_listed=no_website_listed)
                 _discovery_report = {
                     **(result.discover or {}),
                     "profiled_companies": result.profiled_companies,

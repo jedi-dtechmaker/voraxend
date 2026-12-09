@@ -226,8 +226,9 @@ class Scout:
     async def _discover_local_businesses(self):
         """Collect local listings lacking a recorded site for human review.
 
-        This mode does not invoke the usual company/contact strategies, and
-        cannot turn a listing into an email contact on its own.
+        This mode does not invoke the usual company/contact strategies. A
+        publicly listed email is saved as unverified for review, not guessed
+        or treated as a verified person.
         """
         from sellbird.collectors.discover import build_queries, resolve_coordinates, run_discovery
 
@@ -299,9 +300,10 @@ class Scout:
                                          (LOCAL_DISCOVERY_ROTATION_INTERVAL if len(places) > 1
                                           else LOCAL_DISCOVERY_SUCCESS_INTERVAL)))
         logger.info("Scout: local discovery around %s saved %d new businesses with no website "
-                    "listed, and found %d already known. Listings need review; "
-                    "no email contacts were created.",
-                    place, report.new_companies, report.known_companies)
+                    "listed, found %d already known, and recorded %d unverified listed "
+                    "email contacts. Listings need review.",
+                    place, report.new_companies, report.known_companies,
+                    getattr(report, "listed_contacts", 0))
 
     # ── Do-not-contact ──
 

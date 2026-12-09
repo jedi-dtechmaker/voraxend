@@ -926,6 +926,38 @@ async def test_overpass_throttling_is_an_error_not_an_empty_market(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_overpass_ban_in_success_response_is_not_reported_as_zero(monkeypatch):
+    monkeypatch.setattr(D.OpenStreetMap, "BACKOFF", 0.0)
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"error": "Your queries are permanently banned."})
+
+    async with _client(handler) as client:
+        with pytest.raises(D.ProviderExhausted, match="denied queries"):
+            await D.OpenStreetMap().fetch(client, {}, D.DiscoveryQuery(
+                term="restaurant", coordinate="6.5,3.4,10"))
+    assert seen == list(D.OpenStreetMap.ENDPOINTS[:1])
+
+
+@pytest.mark.asyncio
+async def test_overpass_success_status_with_bad_payload_is_not_an_empty_result(monkeypatch):
+    monkeypatch.setattr(D.OpenStreetMap, "BACKOFF", 0.0)
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"error": "service temporarily unavailable"})
+
+    async with _client(handler) as client:
+        with pytest.raises(RuntimeError, match="unavailable or throttling"):
+            await D.OpenStreetMap().fetch(client, {}, D.DiscoveryQuery(
+                term="restaurant", coordinate="6.5,3.4,10"))
+    assert seen == list(D.OpenStreetMap.ENDPOINTS)
+
+
+@pytest.mark.asyncio
 async def test_overpass_falls_over_to_the_next_mirror(monkeypatch):
     monkeypatch.setattr(D.OpenStreetMap, "BACKOFF", 0.0)
     calls = {"n": 0}
